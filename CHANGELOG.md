@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 
 ## [Unreleased]
 
+### Added
+
+- `SteppedDepletionReadoutPulse`: a smoothed +A/-A/+A readout pulse that empties the resonator for both qubit states, for pulses of about 4/kappa to 5/kappa. Edge smoothness is set by `rise_time_ns`. Assumes one kappa for both states and a carrier halfway between the g and e resonator frequencies.
+
 ## [0.10.0] - 2026-12-16
 
 > **⚠️ Compatibility:** a state holding an `EchoMacro` can't be loaded by quam-builder 0.9.0 or older.

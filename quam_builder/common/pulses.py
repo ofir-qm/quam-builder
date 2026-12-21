@@ -1,3 +1,4 @@
+import warnings
 from typing import Union
 
 import numpy as np
@@ -11,6 +12,7 @@ __all__ = [
     "FlatTopCosinePulse",
     "GaussianFilteredSquarePulse",
     "DrachmaReadoutPulse",
+    "SteppedDepletionReadoutPulse",
 ]
 
 MAX_DRACHMA_AMPLITUDE = 0.99
@@ -261,7 +263,7 @@ class DrachmaReadoutPulse(ReadoutPulse):
 
     The pulse is built from the analytic trial function a_T(t) = sin^3(pi t / Tp)
     and inverted through the state-dependent resonator response, following
-    Eqs. (6)-(7) of the paper:
+    Eqs. (6)-(7) of the paper:ø
 
         a_in(t) = [ prod_j (kappa/2 + i*chi_j + d/dt) ] a_T(t) / kappa^(N/2)
 
@@ -511,3 +513,179 @@ class DrachmaReadoutPulse(ReadoutPulse):
                 "or the amplitude."
             )
         return np.concatenate([a_in, padding])
+
+
+# Hann kernel: full width w divided by the 10-90% rise time of the edge it produces.
+_HANN_WIDTH_PER_RISE_TIME = 2.0737
+
+
+@quam_dataclass
+class SteppedDepletionReadoutPulse(ReadoutPulse):
+    """Smoothed +A / -A / +A readout pulse that leaves the resonator empty for both qubit states.
+
+    For a drive bounded by |a_in| <= A, the g/e separation integral |a_g - a_e|^2 dt is largest
+    when the drive always sits at the bound. With both states required to end empty, this gives
+    +A on [0, t1), -A on [t1, t2), +A on [t2, Ts], where t1 and t2 solve
+
+        exp(lam*t2) - exp(lam*t1) = (exp(lam*Ts) - 1) / 2,    lam = kappa/2 + i*chi
+
+    and 2*chi = 2*pi*resonator_splitting_hz. The drive is real and the carrier sits halfway between
+    the g and e resonator frequencies, so a_e = conj(a_g) and one solution empties both states.
+
+    SMOOTHING: the ideal steps are convolved with a unit-area Hann kernel of width w, and the ideal
+    pulse is shortened to Ts = length - w. The resonator is linear and time-invariant, so its
+    response is convolved with the same kernel: it is still zero from Ts + w = length onwards, and
+    t1, t2 need no re-solving for the edge shape. The cost is separation, through the shorter Ts.
+
+    WHEN TO USE: pulses of about 4/kappa to 5/kappa. There, with resonator_splitting_hz / kappa_hz
+    up to about 4.5, it separates more than DrachmaReadoutPulse both at the same amplitude and at the
+    same peak photon number. It is not optimal at a fixed photon number: t1 and t2 are chosen for a
+    drive limited by the output range. Much shorter pulses only gain when limited by the amplitude.
+
+    CHOOSING rise_time_ns: slow enough not to excite resonators on the same feed line, and no slower.
+    The kernel spectrum has its first null at 2/w, i.e. a detuning of about 0.96 / rise_time_ns GHz.
+
+    ASSUMPTIONS AND POSSIBLE EXTENSIONS (not implemented):
+        - State-dependent kappa: t1 and t2 cannot empty both states when kappa_g != kappa_e. Letting
+          the phases of the second and third segments vary as well gives 4 unknowns for the 4 real
+          conditions (a root find starting from the present solution) at the same peak amplitude.
+        - Carrier away from the midpoint: multiply the smoothed waveform by
+          exp(-i*(detuning_g + detuning_e)/2*t), with detunings as in DrachmaReadoutPulse. The g/e
+          difference then rotates in time and needs complex integration weights.
+        - A fourth segment: increases the separation at fixed amplitude once
+          resonator_splitting_hz * length is above about 2.3 (e.g. 5/kappa with splitting/kappa > 3).
+          It leaves one free switching time, which needs a 1D optimization.
+        - Self-Kerr: not corrected; it makes the resonator nonlinear, so depletion is approximate.
+
+    Args:
+        amplitude (float): Plateau level A, within [0, 0.99]. |waveform| never exceeds it.
+        kappa_hz (float): Resonator linewidth kappa/(2*pi) in Hz, shared by both states.
+        resonator_splitting_hz (float): Full distance |f_g - f_e| between the resonator frequencies
+            with the qubit in g and in e, in Hz. This is TWICE the chi of Jerger et al.
+            (arXiv:2406.04891) and twice |qubit.chi|; it equals
+            |detuning_ground_hz - detuning_excited_hz| of DrachmaReadoutPulse.
+        rise_time_ns (float): 10-90% rise time of the edges in ns (default 14).
+        t1_shift_ns (float): Added to the computed t1, to tune the depletion on hardware (default 0).
+        t2_shift_ns (float): Added to the computed t2 (default 0).
+        depletion_time_ns (int): Extra wait after the pulse, as in DrachmaReadoutPulse (default 16).
+        sample_rate (float): Sample rate in Hz (default 1e9).
+    """
+
+    amplitude: float
+    kappa_hz: float
+    resonator_splitting_hz: float
+    rise_time_ns: float = 14.0
+    t1_shift_ns: float = 0.0
+    t2_shift_ns: float = 0.0
+    depletion_time_ns: int = 16
+    sample_rate: float = 1e9
+
+    def __post_init__(self) -> None:
+        self._validate_amplitude()
+        return super().__post_init__()
+
+    def _validate_amplitude(self):
+        if isinstance(self.amplitude, str):
+            return  # unresolved QUAM reference
+        if not 0 <= self.amplitude <= MAX_DRACHMA_AMPLITUDE:
+            raise ValueError(
+                f"SteppedDepletionReadoutPulse.amplitude must be within "
+                f"[0, {MAX_DRACHMA_AMPLITUDE}] (got {self.amplitude})"
+            )
+
+    def _validate(self):
+        self._validate_amplitude()
+        for name in ("kappa_hz", "resonator_splitting_hz", "rise_time_ns", "sample_rate"):
+            if getattr(self, name) <= 0:
+                raise ValueError(
+                    f"SteppedDepletionReadoutPulse.{name} must be positive "
+                    f"(got {getattr(self, name)})"
+                )
+
+    @staticmethod
+    def _solve_switching_times(kappa, chi, duration):
+        """t1, t2 of the ideal (unsmoothed) pulse; ``lam = kappa/2 + i*chi`` in rad per time unit.
+
+        For a given t1, the modulus of the depletion condition fixes t2, which leaves one real
+        equation (the phase) for t1. Several solutions exist only for splitting/kappa above about 6;
+        the one with the largest separation is returned."""
+        from scipy.optimize import brentq
+
+        lam = kappa / 2 + 1j * chi
+        # Condition multiplied by exp(-lam*duration), so that long pulses do not overflow.
+        target = (1 - np.exp(-lam * duration)) / 2
+
+        def t2_and_phase_error(t1):
+            z = target + np.exp(lam * (t1 - duration))
+            t2 = duration + 2 / kappa * np.log(np.abs(z))
+            return t2, np.exp(1j * (np.angle(z) - chi * (t2 - duration)))
+
+        grid = np.linspace(0, duration, 4001)
+        _, error = t2_and_phase_error(grid)
+        crossings = np.flatnonzero(
+            (error.imag[:-1] * error.imag[1:] < 0) & (error.real[:-1] > 0) & (error.real[1:] > 0)
+        )
+        solutions = []
+        for i in crossings:
+            t1 = brentq(lambda t: t2_and_phase_error(t)[1].imag, grid[i], grid[i + 1])
+            t2 = t2_and_phase_error(t1)[0]
+            # t1 = 0, t2 = duration is not a solution, only guard against end-point round-off.
+            if 1e-6 * duration < t1 < t2 < (1 - 1e-6) * duration:
+                solutions.append((t1, t2))
+        if not solutions:
+            raise ValueError(
+                "SteppedDepletionReadoutPulse found no switching times that empty the resonator for "
+                f"both states (kappa = {kappa}, chi = {chi}, duration = {duration})."
+            )
+
+        def separation(times):
+            field = np.zeros_like(grid, dtype=complex)
+            for start, step in ((0, 1), (times[0], -2), (times[1], 2)):
+                field += step * (1 - np.exp(-lam * np.clip(grid - start, 0, None)))
+            return np.sum((field / lam).imag ** 2)
+
+        return max(solutions, key=separation)
+
+    def _timing(self):
+        """``(t1, t2, ideal_length, kernel_width)`` in samples, with the hardware shifts applied."""
+        samples_per_ns = self.sample_rate / 1e9
+        width = _HANN_WIDTH_PER_RISE_TIME * self.rise_time_ns * samples_per_ns
+        ideal_length = self.length - width
+        if ideal_length <= 0:
+            raise ValueError(
+                f"SteppedDepletionReadoutPulse.rise_time_ns = {self.rise_time_ns} needs a smoothing "
+                f"width of {width:.1f} samples, which does not fit in length = {self.length}."
+            )
+        t1, t2 = self._solve_switching_times(
+            kappa=2 * np.pi * self.kappa_hz / self.sample_rate,
+            chi=np.pi * self.resonator_splitting_hz / self.sample_rate,  # half the splitting
+            duration=ideal_length,
+        )
+        t1 += self.t1_shift_ns * samples_per_ns
+        t2 += self.t2_shift_ns * samples_per_ns
+        if not 0 < t1 < t2 < ideal_length:
+            raise ValueError(
+                "SteppedDepletionReadoutPulse t1_shift_ns / t2_shift_ns break the order "
+                f"0 < t1 < t2 < {ideal_length:.1f} (t1 = {t1:.1f}, t2 = {t2:.1f} samples)."
+            )
+        return t1, t2, ideal_length, width
+
+    def waveform_function(self):
+        self._validate()
+        t1, t2, ideal_length, width = self._timing()
+        if min(t1, t2 - t1, ideal_length - t2) < width:
+            warnings.warn(
+                f"SteppedDepletionReadoutPulse: a segment is shorter than the smoothing width "
+                f"({width:.0f} samples), so it may not reach the full amplitude. The resonator is "
+                "still emptied, but separation is lost; reduce rise_time_ns or increase length.",
+                stacklevel=2,
+            )
+
+        # The convolution is done analytically (integral of the Hann kernel) and sampled mid-sample.
+        t = np.arange(self.length) + 0.5
+
+        def edge(start):
+            u = np.clip((t - start) / width, 0, 1)
+            return u - np.sin(2 * np.pi * u) / (2 * np.pi)
+
+        return self.amplitude * (edge(0) - 2 * edge(t1) + 2 * edge(t2) - edge(ideal_length))
